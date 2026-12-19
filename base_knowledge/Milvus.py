@@ -20,6 +20,7 @@ PDF/Word 解析 → 文本切片 → 阿里云 Embedding → Milvus-Lite
 → 稠密向量召回 → 阿里云 Rerank → DeepSeek 生成回答
 """
 
+
 import os
 import re
 import time
@@ -28,20 +29,22 @@ import dashscope
 import numpy as np
 from http import HTTPStatus
 from openai import OpenAI
-from pypdf import PdfReader
-from docx import Document
-from docx.document import Document as _Document
-from docx.oxml.table import CT_Tbl
-from docx.oxml.text.paragraph import CT_P
-from docx.table import Table
+
+from pypdf import PdfReader   # PDF 提取
+from docx import Document    # word 文档打开
+from docx.document import Document as _Document   # 判断父对象是不是 word 文档根
+from docx.oxml.table import CT_Tbl    # word xml 中的表格节点
+from docx.oxml.text.paragraph import CT_P   # word xml 中的段落节点
+from docx.table import Table    # word 表格
 from docx.text.paragraph import Paragraph
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from pymilvus import MilvusClient, DataType
+
+from langchain_text_splitters import RecursiveCharacterTextSplitter   # 按优先级递归切分文本
+from pymilvus import MilvusClient, DataType    # Milvus 客户端，定义字段类型
 
 
 """========= 配置 =========="""
 DB_PATH = "./milvus_demo.db"
-COLLECTION_NAME = "doc_chunks"
+COLLECTION_NAME = "doc_chunks"   # Milvus 集合名称，类似于数据库表名
 
 # 当前文件保持为 PDF；以后换成 .docx 路径即可自动走 Word 解析
 FILE_PATH = r"D:\Agent\base_knowledge\宣洋-简历.pdf"
@@ -52,10 +55,10 @@ ALI_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 EMB_MODEL_NAME = "text-embedding-v4"
 RERANK_MODEL = "qwen3-rerank"
 EMBED_DIM = 1024
-BATCH_SIZE = 5
+BATCH_SIZE = 5   # 最大批次 5 段
 
-RECALL_TOP_K = 15
-FINAL_TOP_K = 6
+RECALL_TOP_K = 15   # 向量粗找回 15 条
+FINAL_TOP_K = 6   # 最终召回 6 条
 
 # DeepSeek：最终回答
 DEEPSEEK_API_KEY = os.getenv("deepseek")
@@ -65,17 +68,17 @@ DEEPSEEK_MODEL = "deepseek-flash"
 # 检查环境变量
 if not ALI_API_KEY:
     raise ValueError("未读取到阿里云 API Key，请设置环境变量 DASHSCOPE_API_KEY")
-
 if not DEEPSEEK_API_KEY:
     raise ValueError("未读取到 DeepSeek API Key，请设置环境变量 deepseek")
 
 dashscope.api_key = ALI_API_KEY
 
+# 阿里云模型负责 Embedding 和 Rerank
 ali_client = OpenAI(
     api_key=ALI_API_KEY,
     base_url=ALI_BASE_URL,
 )
-
+# Deepseek 负责生成回答
 deepseek_client = OpenAI(
     api_key=DEEPSEEK_API_KEY,
     base_url=DEEPSEEK_BASE_URL,
@@ -94,13 +97,14 @@ def embedding_text(texts, text_type="document"):
         return []
 
     all_vectors = []
-
+    # 按 BATCH_SIZE 批次进行切片
     for i in range(0, len(texts), BATCH_SIZE):
         batch = texts[i:i + BATCH_SIZE]
-        resp = None
-
+        resp = None  # 每批开始前清空响应，防止失败时沿用上一批 `resp`
+        # 每批最多重试 3 次
         for attempt in range(3):
             try:
+                # 调用阿里云 Embedding 模型接口
                 resp = ali_client.embeddings.create(
                     model=EMB_MODEL_NAME,
                     input=batch,
@@ -117,15 +121,15 @@ def embedding_text(texts, text_type="document"):
                     f"第 {i} 批 Embedding 失败，"
                     f"重试 {attempt + 1}/3：{e}"
                 )
-                time.sleep(2 * (attempt + 1))
-
+                time.sleep(2 * (attempt + 1))  # 退避等待，2s、4s、6s
+        # 按接口返回的 `index` 排序，保证向量顺序和输入文本顺序一致
         data_sorted = sorted(resp.data, key=lambda x: x.index)
         all_vectors.extend(item.embedding for item in data_sorted)
 
     return all_vectors
 
 
-# 测试 Embedding 维度，只调用一次
+# 测试 Embedding 维度为 1024。只调用一次
 test_vec = embedding_text(["维度测试"])[0]
 _dim = len(test_vec)
 print("阿里云 Embedding 维度：", _dim)
@@ -151,15 +155,19 @@ def ali_rerank(query: str, candidates: list[str], top_n: int):
 
 """================= 文档读取：PDF / DOCX =================="""
 def clean_text(raw: str) -> str:
-    """清理 PDF / Word 提取结果中的不可见控制字符。"""
+    """
+    清理 PDF / Word 提取结果中的不可见控制字符
+    """
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw)
 
 
 def load_pdf(file_path):
-    """读取 PDF 文本。"""
+    """
+    读取 PDF 文本
+    """
     reader = PdfReader(file_path)
     parts = []
-
+    # 逐页提取；某页没有文字时用空字符串
     for page in reader.pages:
         parts.append(page.extract_text() or "")
 
@@ -168,10 +176,13 @@ def load_pdf(file_path):
 
 
 def iter_docx_blocks(parent):
-    """按照 Word 文档中的真实顺序遍历段落和表格。"""
+    """
+    按照 Word 文档中的真实顺序遍历段落和表格
+    """
+    # 只允许从 Word 文档根对象开始遍历
     if not isinstance(parent, _Document):
         raise ValueError("仅支持从 Word 文档根节点遍历")
-
+    # 遍历正文 XML 的直接子节点
     for child in parent.element.body.iterchildren():
         if isinstance(child, CT_P):
             yield Paragraph(child, parent)
@@ -180,20 +191,23 @@ def iter_docx_blocks(parent):
 
 
 def table_to_text(table: Table) -> str:
-    """将 Word 表格转换为可读文本。"""
+    """
+    将 Word 表格转换为可读文本
+    """
     lines = []
-
+    # 逐行处理
     for row in table.rows:
         cells = []
-
+       # 逐单元格处理
         for cell in row.cells:
+           # 合并单元格中的段落文本
             cell_text = " ".join(
                 paragraph.text.strip()
                 for paragraph in cell.paragraphs
                 if paragraph.text.strip()
             )
             cells.append(cell_text)
-
+        # 一行的格式：学历 | 学校 | 时间
         line = " | ".join(cells).strip()
         if line:
             lines.append(line)
@@ -202,10 +216,12 @@ def table_to_text(table: Table) -> str:
 
 
 def load_docx(file_path):
-    """读取 .docx 中的段落和表格。"""
+    """
+    读取 .docx 中的段落和表格
+    """
     doc = Document(file_path)
     parts = []
-
+    # 按真实顺序拿块
     for block in iter_docx_blocks(doc):
         if isinstance(block, Paragraph):
             text = block.text.strip()
@@ -222,7 +238,9 @@ def load_docx(file_path):
 
 
 def load_document(file_path):
-    """根据扩展名自动选择 PDF 或 Word 解析逻辑。"""
+    """
+    根据扩展名自动选择 PDF 或 Word 解析逻辑
+    """
     if not os.path.isfile(file_path):
         raise FileNotFoundError(f"文件不存在：{file_path}")
 
@@ -245,7 +263,6 @@ def load_document(file_path):
         f"不支持的文件类型：{ext}（当前支持 .pdf / .docx）"
     )
 
-
 print("当前文件：", FILE_PATH)
 print("文件是否存在：", os.path.isfile(FILE_PATH))
 
@@ -258,6 +275,7 @@ if not raw_text.strip():
     )
 
 
+"""=============================================主流程============================================="""
 """================= 1. Milvus-Lite =================="""
 milvus_client = MilvusClient(DB_PATH)
 
@@ -265,23 +283,24 @@ schema = milvus_client.create_schema(
     auto_id=True,
     enable_dynamic_field=True,
 )
-
+# 如果集合存在，则删除，不是增量追加
 if milvus_client.has_collection(COLLECTION_NAME):
     milvus_client.drop_collection(COLLECTION_NAME)
     print("已删除旧集合：", COLLECTION_NAME)
+# 字段定义
+schema.add_field("id", DataType.INT64, is_primary=True)   # 主键
+schema.add_field("vector", DataType.FLOAT_VECTOR, dim=_dim)   # 1024 维浮点向量
+schema.add_field("text", DataType.VARCHAR, max_length=65535)   # 切片原文
+schema.add_field("source", DataType.VARCHAR, max_length=1024)   # 文档来源
+schema.add_field("chunk_index", DataType.INT64)   # 切片索引
 
-schema.add_field("id", DataType.INT64, is_primary=True)
-schema.add_field("vector", DataType.FLOAT_VECTOR, dim=_dim)
-schema.add_field("text", DataType.VARCHAR, max_length=65535)
-schema.add_field("source", DataType.VARCHAR, max_length=1024)
-schema.add_field("chunk_index", DataType.INT64)
-
-# 当前为稠密向量检索，不包含 BM25
+# 稠密向量检索，不包含 BM25
 index_params = milvus_client.prepare_index_params()
+# 只给 vector 字段创建索引
 index_params.add_index(
     field_name="vector",
-    index_type="AUTOINDEX",
-    metric_type="COSINE",
+    index_type="AUTOINDEX",  # 自动选择合适索引
+    metric_type="COSINE",  # 余弦距离
 )
 
 milvus_client.create_collection(
@@ -295,11 +314,11 @@ print("✅ 向量库创建成功！")
 
 """================= 2. 文档切片 =================="""
 splitter = RecursiveCharacterTextSplitter(
-    chunk_size=500,
-    chunk_overlap=80,
-    separators=["\n\n", "\n", "。", "！", "？", "；", " ", ""],
+    chunk_size=300,  # 切片大小，每块的字数
+    chunk_overlap=40,   # 相邻切片重叠字数
+    separators=["\n\n", "\n", "。", "！", "？", "；", " ", ""], # 优先切分的分隔符
 )
-
+# 去首尾空白并过滤空块
 chunks = [
     chunk.strip()
     for chunk in splitter.split_text(raw_text)
@@ -315,9 +334,9 @@ for idx, chunk in enumerate(chunks):
 
 
 """================= 3. 文档向量化 =================="""
+# 查看向量形状
 vectors = embedding_text(chunks, text_type="document")
 vectors = np.asarray(vectors)
-
 print("向量形状：", vectors.shape)
 
 for idx, vector in enumerate(vectors):
@@ -331,6 +350,7 @@ for idx, vector in enumerate(vectors):
 records = []
 
 for i in range(len(chunks)):
+    # 一条记录对应一个切片：向量、原文、来源、切片索引
     records.append(
         {
             "vector": vectors[i].tolist(),
@@ -339,7 +359,7 @@ for i in range(len(chunks)):
             "chunk_index": i,
         }
     )
-
+# 插入后 刷新，让数据对检索可见
 res = milvus_client.insert(
     collection_name=COLLECTION_NAME,
     data=records,
@@ -348,16 +368,16 @@ res = milvus_client.insert(
 milvus_client.flush(COLLECTION_NAME)
 
 print("插入结果：", res)
-
+# 核对实体数
 stats = milvus_client.get_collection_stats(COLLECTION_NAME)
 print("实体数：", stats["row_count"])
 
 
 """================= 5. 向量检索 + Rerank =================="""
 query = "宣洋的教育背景，本科和硕士学校分别是什么？工作经历有几段？和AI视频制作相关的项目经历是哪一段？"
-
+# query 向量化
 q_vec = embedding_text([query], text_type="query")[0]
-
+# 向量检索，返回原文和切片编号
 vec_search = milvus_client.search(
     collection_name=COLLECTION_NAME,
     data=[q_vec],
@@ -365,7 +385,7 @@ vec_search = milvus_client.search(
     metric_type="COSINE",
     output_fields=["text", "chunk_index"],
 )
-
+# `data=[q_vec]` 是批量形式，所以第 0 项就是当前问题的结果
 candidate_hits = vec_search[0]
 
 if not candidate_hits:
@@ -374,7 +394,7 @@ if not candidate_hits:
 print(
     f"\n========向量检索召回 {len(candidate_hits)} 条候选=========="
 )
-
+# 单独抽出文本，供 Rerank 使用
 candidate_texts = [
     hit["entity"]["text"]
     for hit in candidate_hits
@@ -390,7 +410,7 @@ for i, hit in enumerate(candidate_hits):
     )
     print("#" * 80)
     print(hit["entity"]["text"])
-
+# 防止候选少于 6 条时请求 `top_n=6` 出现越界或报错
 rerank_results = ali_rerank(
     query=query,
     candidates=candidate_texts,
@@ -405,7 +425,7 @@ for rank, item in enumerate(rerank_results):
     idx = item.index
     text = candidate_texts[idx]
     origin_hit = candidate_hits[idx]
-
+    # 最终上下文按 Rerank 顺序放入
     final_context.append(text)
 
     print("\n" + "=" * 80)
@@ -420,6 +440,7 @@ for rank, item in enumerate(rerank_results):
 
 
 """================= 6. DeepSeek 生成 RAG 回答 =================="""
+# 用分隔线把精排片段拼成一段，放进 system prompt
 context_str = "\n------\n".join(final_context)
 
 system_prompt = f"""
@@ -471,9 +492,8 @@ system_prompt = f"""
 {context_str}
 """
 
-
 print("🤖 正在调用 DeepSeek 进行回复......")
-
+# 调用 DeepSeek 生成 RAG 回答
 llm_resp = deepseek_client.chat.completions.create(
     model=DEEPSEEK_MODEL,
     messages=[
@@ -487,6 +507,9 @@ llm_resp = deepseek_client.chat.completions.create(
         },
     ],
     temperature=0.01,
+    max_tokens=4028,
+    top_p=0.95,
+    stop=["\n\n"]
 )
 
 print("\n========📝 DeepSeek RAG 回答==========")
